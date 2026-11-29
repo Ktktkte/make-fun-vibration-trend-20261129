@@ -480,13 +480,18 @@ def solve(t, v):
         elif late_m - early_post >= max(0.12, 0.3 * (late_m - pre)):
             kind = "rise"
             _from_step = True
-        elif find_substep(bt, by, tau) \
-                and find_substep(bt, by, tau)[2] >= 0.3 * step_d:
-            kind = "rise"
-            _from_step = True
-            tau = find_substep(bt, by, tau)[1]
         else:
-            tau = walkback(bt, by, tau, step_d, pre)
+            # Two-stage rise check: scan once and reuse the result.
+            # (Previously find_substep() ran three times here -- once
+            # per condition and once for the onset -- tripling an
+            # O(B^2) scan on every step candidate.)
+            _sub = find_substep(bt, by, tau)
+            if _sub and _sub[2] >= 0.3 * step_d:
+                kind = "rise"
+                _from_step = True
+                tau = _sub[1]
+            else:
+                tau = walkback(bt, by, tau, step_d, pre)
     if kind in ("rise", "rise2", "riseQ"):
         _slow = (best2 is not None and best2[3] < 0.010) or \
             (kind == "riseQ" and bestq is not None
