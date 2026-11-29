@@ -20,7 +20,11 @@ Pipeline (log10 amplitudes), each stage a named function:
      checks (spike recovery, step stability, restart transients).
 
 Dev validation (2026-11-29): 8/8 public examples pass
-(label + onset within the checker's 4-day tolerance).
+(label + onset within the checker's 4-day tolerance), re-checked
+after the fix-up revisions (restructure + substep-scan cache):
+dev-1 sustained_rise, dev-2 no_change, dev-3 insufficient_data,
+dev-4 step_stable, dev-5 no_change, dev-6 step_stable,
+dev-7 spike_recovery, dev-8 no_change -- all onsets unchanged.
 """
 import json
 import math
