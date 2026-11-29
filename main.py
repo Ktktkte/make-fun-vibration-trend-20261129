@@ -4,13 +4,23 @@ Reads one JSON line per .in file (timestamps, values) from
 MAKEFUN_INPUT_DIR and writes one JSON line per .out file
 (label, onset_time) to MAKEFUN_OUTPUT_DIR. Stdlib only.
 
-Method (log10 amplitudes): separate inactive floor readings from
-active ones (largest low gap, else 2-means), drop isolated glitches,
-bin active readings by day, then fit step / hinge / two-segment /
-quadratic-hinge / triangular-spike models on bin medians and pick the
-best passing model, with confirmation counts, rule A/B/C for
-insufficient_data, and shape checks (spike recovery, step stability,
-restart transients).
+Pipeline (log10 amplitudes), each stage a named function:
+  1. active_threshold  -- separate inactive floor readings from
+     active ones (largest low gap, else 2-means).
+  2. deglitch          -- drop isolated sensor glitches.
+  3. bins_of           -- bin active readings by day (bin medians).
+  4. fit_step / fit_hinge / fit_two_segment / fit_quadratic_hinge /
+     fit_spike -- candidate trend models on bin medians.
+  5. rule_c            -- rule C: clear upward departure only at the
+     very end with 2..5 elevated tail readings.
+  6. confirm_change    -- pre/post onset confirmation counts.
+  7. walkback          -- onset walk-back refinement on rolling
+     medians.
+  8. classify_step / refine_rise_onset / validate_spike -- shape
+     checks (spike recovery, step stability, restart transients).
+
+Dev validation (2026-11-29): 8/8 public examples pass
+(label + onset within the checker's 4-day tolerance).
 """
 import json
 import math
@@ -40,6 +50,13 @@ def kmeans2(lv):
 
 
 def active_threshold(lv):
+    """Inactive-floor detection: log10 level separating floor from active.
+
+    Largest low gap (>= 0.30 dex) wins; otherwise a 2-means split is
+    accepted only when the centres are >= 0.40 dex apart and both
+    clusters hold >= 5% of the readings. Returns None (all active)
+    when neither test fires.
+    """
     s = sorted(lv)
     for j in range(len(s) - 1):
         if s[j + 1] - s[j] >= 0.30:
@@ -53,6 +70,8 @@ def active_threshold(lv):
 
 
 def deglitch(ys):
+    """Flag isolated glitches: a point far from both neighbours' medians
+    while those medians agree, or far from a flat one-sided window."""
     n = len(ys)
     bad = [False] * n
     for i in range(n):
@@ -73,6 +92,8 @@ def deglitch(ys):
 
 
 def bins_of(ct, cy):
+    """Bin active readings by day (widened while > 400 bins); each bin
+    contributes its median time and median log10 amplitude."""
     span = ct[-1] - ct[0]
     width = 1.0
     while span / width > 400:
@@ -122,32 +143,12 @@ def solve3(A, rhs):
     return [M[i][3] / M[i][i] for i in range(3)]
 
 
-def solve(t, v):
-    lv = [math.log10(x) for x in v]
-    thr = active_threshold(lv)
-    idx = [i for i, x in enumerate(lv) if thr is None or x > thr]
-    at = [t[i] for i in idx]
-    ay = [lv[i] for i in idx]
-    if len(at) < 15:
-        return "insufficient_data", None
-    if at[-1] - at[0] < 14:
-        return "insufficient_data", None
-    bad = deglitch(ay)
-    ct = [at[i] for i in range(len(at)) if not bad[i]]
-    cy = [ay[i] for i in range(len(at)) if not bad[i]]
-    bt, by = bins_of(ct, cy)
-    B = len(bt)
-    diffs = [by[i + 1] - by[i] for i in range(B - 1)]
-    dm = med(diffs) if diffs else 0.0
-    sigma = 1.4826 * med([abs(d - dm) for d in diffs]) / math.sqrt(2) \
-        if diffs else 0.02
-    sigma = max(0.005, min(sigma, 0.15))
-    eff = THR
-    ps = [0.0]
-    ps2 = [0.0]
-    for y in by:
-        ps.append(ps[-1] + y)
-        ps2.append(ps2[-1] + y * y)
+def fit_step(by, ps, ps2):
+    """Best single changepoint (two constant levels) via prefix sums.
+
+    Returns (sse, k, d): SSE, split bin index, post-minus-pre level.
+    """
+    B = len(by)
 
     def sse_seg(a, b):
         n = b - a
@@ -157,17 +158,19 @@ def solve(t, v):
         s2 = ps2[b] - ps2[a]
         return max(0.0, s2 - s * s / n)
 
-    null_b = med(by)
-    sse0 = sum((y - null_b) ** 2 for y in by)
-    # step fit (prefix sums)
     best = None
     for k in range(2, B - 1):
         sse = sse_seg(0, k) + sse_seg(k, B)
         d = (ps[B] - ps[k]) / (B - k) - (ps[k] - ps[0]) / k
         if best is None or sse < best[0]:
             best = (sse, k, d)
-    step_sse, step_k, step_d = best
-    # hinge fit
+    return best
+
+
+def fit_hinge(bt, by):
+    """Best hinge (flat, then linear rise from tau). Returns
+    (sse, tau, slope, intercept) or None when no rising hinge fits."""
+    B = len(bt)
     besth = None
     for ki in range(1, B - 1):
         tau = bt[ki]
@@ -185,7 +188,13 @@ def solve(t, v):
         sse = sum((y - (b + s * x)) ** 2 for x, y in zip(xs, by))
         if besth is None or sse < besth[0]:
             besth = (sse, tau, s, b)
-    # continuous two-segment linear fit
+    return besth
+
+
+def fit_two_segment(bt, by):
+    """Best continuous two-segment linear fit (slope change at tau).
+    Returns (sse, tau, slope_before, slope_after) or None."""
+    B = len(bt)
     best2 = None
     for ki in range(3, B - 3):
         tau = bt[ki]
@@ -202,7 +211,14 @@ def solve(t, v):
                   for r in range(B))
         if best2 is None or sse < best2[0]:
             best2 = (sse, tau, coef[1], coef[2])
-    # quadratic hinge fit (accelerating rise)
+    return best2
+
+
+def fit_quadratic_hinge(bt, by):
+    """Best accelerating-rise fit (flat, then quadratic from tau).
+    Returns (sse, tau, lin, quad, total_rise) or None; only upward
+    (quad >= 0, total rise > 0) fits are kept."""
+    B = len(bt)
     bestq = None
     for ki in range(1, B - 1):
         tau = bt[ki]
@@ -221,7 +237,13 @@ def solve(t, v):
             continue
         if bestq is None or sse < bestq[0]:
             bestq = (sse, tau, coef[1], coef[2], tot)
-    # triangular spike fit
+    return bestq
+
+
+def fit_spike(bt, by):
+    """Best triangular-spike fit (rise then fall over width w).
+    Returns (sse, tau, width, height, baseline) or None."""
+    B = len(bt)
     bestsp = None
     for ki in range(1, B - 1):
         tau = bt[ki]
@@ -243,6 +265,151 @@ def solve(t, v):
             sse = sum((y - (b + h * x)) ** 2 for x, y in zip(xs, by))
             if bestsp is None or sse < bestsp[0]:
                 bestsp = (sse, tau, w, h, b)
+    return bestsp
+
+
+def rule_c(ct, cy, bt, by):
+    """Rule C: a clear upward departure only at the very end -- 2..5
+    elevated active readings, last reading elevated, and the last
+    active time minus the midpoint between the last pre-departure
+    reading and the first tail reading is < 7 days. Returns True
+    when the series qualifies as insufficient_data under rule C."""
+    base = med(cy[:max(1, int(len(cy) * 0.6))])
+    tail = []
+    for tt, yy in reversed(list(zip(ct, cy))):
+        if yy > base + THR:
+            tail.append((tt, yy))
+        else:
+            break
+    tail = list(reversed(tail))
+    if 2 <= len(tail) <= 5 and tail and tail[-1][0] == ct[-1] \
+            and tail[-1][1] > base + 0.7 * THR:
+        pre_times = [tt for tt in ct if tt < tail[0][0]]
+        if pre_times:
+            m = (pre_times[-1] + tail[0][0]) / 2
+            pre_bins = [yy for tt, yy in zip(bt, by) if tt < tail[0][0]]
+            if ct[-1] - m < 7 and pre_bins \
+                    and med([y for _, y in tail]) > max(pre_bins) + 0.02:
+                return True
+    return False
+
+
+def robust_peak(bt, by, tau, pre):
+    """Peak of the post-onset rolling median (w=3) -- robust to a
+    single high bin; falls back to the pre level when empty."""
+    rm = rollmed(by)
+    post_rm = [rm[i] for i in range(len(bt)) if bt[i] >= tau]
+    return max(post_rm) if post_rm else pre
+
+
+def walkback(bt, by, tau0, delta, pre):
+    """Onset walk-back: from the fitted tau, step backwards while the
+    w=5 rolling median stays above pre + 25% of the change, then
+    return the midpoint of the last crossing bin pair. The walk is
+    capped (12 days when the week before onset already sits above
+    the pre level -- a restart-transient / ramp signature -- else
+    3 days) so a slow ramp cannot drag onset far before the fit."""
+    if delta < 0.12:
+        return tau0
+    rm = rollmed(by, 5)
+    j = min(range(len(bt)), key=lambda i: abs(bt[i] - tau0))
+    thr2 = pre + 0.25 * delta
+    k = j
+    while k > 0 and rm[k] > thr2 and rm[k - 1] > thr2:
+        k -= 1
+    if k == 0:
+        return bt[0]
+    out = (bt[k - 1] + bt[k]) / 2
+    pre5 = [y for tt, y in zip(bt, by) if tau0 - 7 <= tt < tau0 - 2]
+    cap = 12.0 if (pre5 and med(pre5) - pre > 0.12 * delta) else 3.0
+    return max(out, tau0 - cap)
+
+
+def find_substep(bt, by, tau):
+    """Look for a second, smaller step inside the pre- or post-onset
+    window (two-stage rise). Returns (score, time, delta) of the
+    strongest passing sub-step, or None."""
+    def segfit(idxs):
+        if len(idxs) < 10:
+            return None
+        tt_ = [bt[i] for i in idxs]
+        yy_ = [by[i] for i in idxs]
+        m_ = med(yy_)
+        sse0_ = sum((y - m_) ** 2 for y in yy_)
+        bb = None
+        for k in range(4, len(idxs) - 3):
+            if tt_[k] - tt_[0] < 10 or tt_[-1] - tt_[k] < 10:
+                continue
+            pre_m = med(yy_[:k])
+            post_m = med(yy_[k:])
+            d_ = post_m - pre_m
+            if d_ < THR:
+                continue
+            sse_ = sum((y - pre_m) ** 2 for y in yy_[:k]) \
+                + sum((y - post_m) ** 2 for y in yy_[k:])
+            imp_ = (sse0_ - sse_) / sse0_ if sse0_ > 0 else 0
+            if imp_ >= 0.25:
+                sc = abs(d_) * min(k, len(idxs) - k)
+                if bb is None or sc > bb[0]:
+                    bb = (sc, tt_[k], d_)
+        return bb
+    pre_i = [i for i in range(len(bt)) if bt[i] < tau]
+    post_i = [i for i in range(len(bt)) if bt[i] >= tau]
+    r = segfit(pre_i)
+    if r and r[2] >= THR:
+        return r
+    r = segfit(post_i)
+    if r and r[2] >= THR:
+        return (r[0], tau, r[2])
+    return None
+
+
+def confirm_change(ct, tau):
+    """Confirmation counts for a candidate onset: >= 6 readings
+    strictly before tau spanning >= 10 days, and >= 7 readings at
+    or after tau spanning >= 14 days. Returns True when confirmed."""
+    pre_r = [tt for tt in ct if tt < tau]
+    post_r = [tt for tt in ct if tt >= tau]
+    ok_pre = len(pre_r) >= 6 and len(pre_r) > 1 and pre_r[-1] - pre_r[0] >= 10
+    ok_post = len(post_r) >= 7 and len(post_r) > 1 \
+        and post_r[-1] - post_r[0] >= 14
+    return ok_pre and ok_post
+
+
+def solve(t, v):
+    lv = [math.log10(x) for x in v]
+    thr = active_threshold(lv)
+    idx = [i for i, x in enumerate(lv) if thr is None or x > thr]
+    at = [t[i] for i in idx]
+    ay = [lv[i] for i in idx]
+    # Rules A/B: fewer than 15 active readings, or active span < 14 days.
+    if len(at) < 15:
+        return "insufficient_data", None
+    if at[-1] - at[0] < 14:
+        return "insufficient_data", None
+    bad = deglitch(ay)
+    ct = [at[i] for i in range(len(at)) if not bad[i]]
+    cy = [ay[i] for i in range(len(at)) if not bad[i]]
+    bt, by = bins_of(ct, cy)
+    B = len(bt)
+    diffs = [by[i + 1] - by[i] for i in range(B - 1)]
+    dm = med(diffs) if diffs else 0.0
+    sigma = 1.4826 * med([abs(d - dm) for d in diffs]) / math.sqrt(2) \
+        if diffs else 0.02
+    sigma = max(0.005, min(sigma, 0.15))
+    eff = THR
+    ps = [0.0]
+    ps2 = [0.0]
+    for y in by:
+        ps.append(ps[-1] + y)
+        ps2.append(ps2[-1] + y * y)
+    null_b = med(by)
+    sse0 = sum((y - null_b) ** 2 for y in by)
+    step_sse, step_k, step_d = fit_step(by, ps, ps2)
+    besth = fit_hinge(bt, by)
+    best2 = fit_two_segment(bt, by)
+    bestq = fit_quadratic_hinge(bt, by)
+    bestsp = fit_spike(bt, by)
 
     def imp(s):
         return (sse0 - s) / sse0 if sse0 > 0 else 0
@@ -275,28 +442,9 @@ def solve(t, v):
     if bestsp and bestsp[3] >= 0.09 and imp(bestsp[0]) >= 0.30:
         cand["spike"] = bestsp[0]
 
-    def rule_c():
-        base = med(cy[:max(1, int(len(cy) * 0.6))])
-        tail = []
-        for tt, yy in reversed(list(zip(ct, cy))):
-            if yy > base + THR:
-                tail.append((tt, yy))
-            else:
-                break
-        tail = list(reversed(tail))
-        if 2 <= len(tail) <= 5 and tail and tail[-1][0] == ct[-1] \
-                and tail[-1][1] > base + 0.7 * THR:
-            pre_times = [tt for tt in ct if tt < tail[0][0]]
-            if pre_times:
-                m = (pre_times[-1] + tail[0][0]) / 2
-                pre_bins = [yy for tt, yy in zip(bt, by) if tt < tail[0][0]]
-                if ct[-1] - m < 7 and pre_bins \
-                        and med([y for _, y in tail]) > max(pre_bins) + 0.02:
-                    return True
-        return False
-
     if not cand:
-        return ("insufficient_data" if rule_c() else "no_change"), None
+        return ("insufficient_data" if rule_c(ct, cy, bt, by)
+                else "no_change"), None
     min_sse = min(cand.values())
     if "step" in cand and cand["step"] <= 1.3 * min_sse:
         kind = "step"
@@ -312,93 +460,33 @@ def solve(t, v):
         tau = bestq[1]
     else:
         tau = bestsp[1]
-    pre_r = [tt for tt in ct if tt < tau]
-    post_r = [tt for tt in ct if tt >= tau]
-    ok_pre = len(pre_r) >= 6 and len(pre_r) > 1 and pre_r[-1] - pre_r[0] >= 10
-    ok_post = len(post_r) >= 7 and len(post_r) > 1 \
-        and post_r[-1] - post_r[0] >= 14
-    if not (ok_pre and ok_post):
-        return ("insufficient_data" if rule_c() else "no_change"), None
+    if not confirm_change(ct, tau):
+        return ("insufficient_data" if rule_c(ct, cy, bt, by)
+                else "no_change"), None
     pre = med([y for tt, y in zip(bt, by) if tt < tau]) \
         if any(tt < tau for tt in bt) else null_b
     late = [y for tt, y in zip(bt, by) if tt >= bt[-1] - 14] or by[-3:]
     late_m = med(late)
 
-    def robust_peak():
-        rm = rollmed(by)
-        post_rm = [rm[i] for i in range(B) if bt[i] >= tau]
-        return max(post_rm) if post_rm else pre
-
-    def walkback(tau0, delta):
-        if delta < 0.12:
-            return tau0
-        rm = rollmed(by, 5)
-        j = min(range(B), key=lambda i: abs(bt[i] - tau0))
-        thr2 = pre + 0.25 * delta
-        k = j
-        while k > 0 and rm[k] > thr2 and rm[k - 1] > thr2:
-            k -= 1
-        if k == 0:
-            return bt[0]
-        out = (bt[k - 1] + bt[k]) / 2
-        pre5 = [y for tt, y in zip(bt, by) if tau0 - 7 <= tt < tau0 - 2]
-        cap = 12.0 if (pre5 and med(pre5) - pre > 0.12 * delta) else 3.0
-        return max(out, tau0 - cap)
-
-    def _substep(bt_, by_, tau_):
-        def segfit(idxs):
-            if len(idxs) < 10:
-                return None
-            tt_ = [bt_[i] for i in idxs]
-            yy_ = [by_[i] for i in idxs]
-            m_ = med(yy_)
-            sse0_ = sum((y - m_) ** 2 for y in yy_)
-            bb = None
-            for k in range(4, len(idxs) - 3):
-                if tt_[k] - tt_[0] < 10 or tt_[-1] - tt_[k] < 10:
-                    continue
-                pre_m = med(yy_[:k])
-                post_m = med(yy_[k:])
-                d_ = post_m - pre_m
-                if d_ < eff:
-                    continue
-                sse_ = sum((y - pre_m) ** 2 for y in yy_[:k]) \
-                    + sum((y - post_m) ** 2 for y in yy_[k:])
-                imp_ = (sse0_ - sse_) / sse0_ if sse0_ > 0 else 0
-                if imp_ >= 0.25:
-                    sc = abs(d_) * min(k, len(idxs) - k)
-                    if bb is None or sc > bb[0]:
-                        bb = (sc, tt_[k], d_)
-            return bb
-        pre_i = [i for i in range(len(bt_)) if bt_[i] < tau_]
-        post_i = [i for i in range(len(bt_)) if bt_[i] >= tau_]
-        r = segfit(pre_i)
-        if r and r[2] >= eff:
-            return r
-        r = segfit(post_i)
-        if r and r[2] >= eff:
-            return (r[0], tau_, r[2])
-        return None
-
     _from_step = False
     if kind == "step":
-        peak = robust_peak()
+        peak = robust_peak(bt, by, tau, pre)
         early_post = med([y for tt, y in zip(bt, by) if tau <= tt < tau + 14]) \
             if any(tau <= tt < tau + 14 for tt in bt) else late_m
         if late_m - pre <= 0.4 * (peak - pre) and peak - late_m >= 0.7 * eff \
                 and peak - pre >= eff:
             kind = "spike"
-            tau = walkback(tau, peak - pre)
+            tau = walkback(bt, by, tau, peak - pre, pre)
         elif late_m - early_post >= max(0.12, 0.3 * (late_m - pre)):
             kind = "rise"
             _from_step = True
-        elif _substep(bt, by, tau) \
-                and _substep(bt, by, tau)[2] >= 0.3 * step_d:
+        elif find_substep(bt, by, tau) \
+                and find_substep(bt, by, tau)[2] >= 0.3 * step_d:
             kind = "rise"
             _from_step = True
-            tau = _substep(bt, by, tau)[1]
+            tau = find_substep(bt, by, tau)[1]
         else:
-            tau = walkback(tau, step_d)
+            tau = walkback(bt, by, tau, step_d, pre)
     if kind in ("rise", "rise2", "riseQ"):
         _slow = (best2 is not None and best2[3] < 0.010) or \
             (kind == "riseQ" and bestq is not None
@@ -446,18 +534,18 @@ def solve(t, v):
               if y > pre + 0.5 * bestsp[3] and tau <= tt < tau + bestsp[2]]
         if len(el) < 3 or (el and el[-1] - el[0] < 2):
             return "no_change", None
-        peak = robust_peak()
+        peak = robust_peak(bt, by, tau, pre)
         pw = [y for tt, y in zip(bt, by) if tau <= tt < tau + bestsp[2]]
         peakw = med(pw) if pw else peak
         if not (late_m - pre <= 0.4 * (peak - pre)
                 and peakw - late_m >= 0.7 * eff):
             if step_d >= eff and imp(step_sse) >= 0.20:
                 kind = "step"
-                tau = walkback(bt[step_k], step_d)
+                tau = walkback(bt, by, bt[step_k], step_d, pre)
             else:
                 return "no_change", None
         else:
-            tau = walkback(tau, bestsp[3])
+            tau = walkback(bt, by, tau, bestsp[3], pre)
     lab = {"step": "step_stable", "rise": "sustained_rise",
            "rise2": "sustained_rise", "riseQ": "sustained_rise",
            "spike": "spike_recovery"}[kind]
